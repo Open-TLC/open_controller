@@ -14,7 +14,7 @@
         "type": "detector",
         "trigger": "change",
         "det_mapping_mode": "direct",
-        "topic_prefix": "detector.control",
+        "topic_prefix": "detector.data",
         "det_map": {
             "sumo_det1":"det1"
         },
