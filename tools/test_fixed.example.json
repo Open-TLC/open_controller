@@ -1,0 +1,14 @@
+{
+  "controller_id": "266",
+  "nats": {
+    "server": "10.8.0.36",
+    "port": 4222
+  },
+  "ALL_RED_TIME": 20,
+  "cycle_seconds": 65,
+  "groups": {
+    "1": {"green_start_s": 0, "green_end_s": 15},
+    "2": {"green_start_s": 25, "green_end_s": 35},
+    "3": {"green_start_s": 45, "green_end_s": 55}
+  }
+}

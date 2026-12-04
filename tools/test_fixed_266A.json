@@ -1,0 +1,30 @@
+{
+  "controller_id": "266",
+  "nats": {
+    "server": "10.8.0.36",
+    "port": 4222
+  },
+  "ALL_RED_TIME": 20,
+  "cycle_seconds": 60,
+  "groups": {
+    "1": {"green_start_s": 0, "green_end_s": 10},
+    "3": {"green_start_s": 0, "green_end_s": 10},
+    "4": {"green_start_s": 0, "green_end_s": 10},
+    "5": {"green_start_s": 0, "green_end_s": 10},
+    "6": {"green_start_s": 0, "green_end_s": 10},
+    "7": {"green_start_s": 0, "green_end_s": 10},
+    "8": {"green_start_s": 0, "green_end_s": 10},
+   "17": {"green_start_s": 0, "green_end_s": 60},
+
+   "13": {"green_start_s": 0, "green_end_s": 30},
+   "15": {"green_start_s": 0, "green_end_s": 30},
+
+    "2": {"green_start_s": 20, "green_end_s": 30},
+    "9": {"green_start_s": 20, "green_end_s": 30},
+
+   "11": {"green_start_s": 40, "green_end_s": 50},
+   "12": {"green_start_s": 40, "green_end_s": 50},
+   "16": {"green_start_s": 40, "green_end_s": 50}
+
+  }
+}
