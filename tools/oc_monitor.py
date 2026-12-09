@@ -88,10 +88,20 @@ def parse_args() -> argparse.Namespace:
         help="Print every received NATS message (diagnostic output)",
     )
     parser.add_argument(
+        "--show-red",
+        action="store_true",
+        help="Also print transitions to red/amber and their command delays",
+    )
+    parser.add_argument(
         "--delay-threshold",
         type=float,
         default=1.0,
         help="Seconds before an unfulfilled command is reported as delayed",
+    )
+    parser.add_argument(
+        "--conf-time",
+        action="store_true",
+        help="At green start, report the closest observed conflict-group clearance time",
     )
     return parser.parse_args()
 
@@ -125,6 +135,10 @@ def parse_group_id(value: Any) -> int:
     if text.lower().startswith("group"):
         text = text[5:]
     return int(text)
+
+
+def action_group_label(action: str, group_id: int) -> str:
+    return f"{action:<8} group {group_id:>2}"
 
 
 def _find_parameter_block(
@@ -328,13 +342,35 @@ def intergreen_explanation(
     for blocker_id, matrix_time in sorted(blockers.items()):
         blocker_status = statuses.get(blocker_id)
         required_after_amber = max(0.0, matrix_time - amber_red)
-        detail = f"group {blocker_id}: matrix {matrix_time:g}s"
+        detail = f"group {blocker_id:>2}: matrix {matrix_time:g}s"
         if blocker_status and blocker_id in amber_started_at:
             elapsed_amber = max(0.0, now - amber_started_at[blocker_id])
             remaining = max(0.0, required_after_amber - elapsed_amber)
             detail += f", about {remaining:.1f}s intergreen remaining after amber"
         details.append(detail)
     return "possible intergreen wait: " + "; ".join(details)
+
+
+def closest_conflict_clearance(
+    target_group: int,
+    green_started_at: float,
+    green_ended_at: dict[int, float],
+    params: ControllerParameters | None,
+) -> tuple[int, float, float] | None:
+    """Return blocker, elapsed-after-intergreen, and matrix intergreen seconds."""
+    if params is None:
+        return None
+    candidates = []
+    for blocker_id, intergreen in params.intergreens.get(target_group, {}).items():
+        ended_at = green_ended_at.get(blocker_id)
+        if ended_at is None:
+            continue
+        difference = green_started_at - (ended_at + intergreen)
+        candidates.append((difference, blocker_id, intergreen))
+    if not candidates:
+        return None
+    difference, blocker_id, intergreen = min(candidates)
+    return blocker_id, difference, intergreen
 
 
 async def run() -> None:
@@ -385,6 +421,7 @@ async def run() -> None:
     print(f"Connected to {nats_url}; subscribing to command and status subjects.", flush=True)
     statuses: dict[int, GroupStatus] = {}
     amber_started_at: dict[int, float] = {}
+    green_ended_at: dict[int, float] = {}
     pending: dict[int, PendingCommand] = {}
     last_command_target: dict[int, bool] = {}
     observed_controller_ids: set[str] = set()
@@ -492,21 +529,47 @@ async def run() -> None:
         )
         if started_green or started_amber:
             target = started_green
-            if pending_command is not None and pending_command.desired_green == target:
+            show_event = started_green or args.show_red
+            conf_suffix = ""
+            if started_green and args.conf_time:
+                closest = closest_conflict_clearance(
+                    group_id,
+                    now,
+                    green_ended_at,
+                    params,
+                )
+                if closest is None:
+                    conf_suffix = "; conf-time unavailable (no observed conflict green end)"
+                else:
+                    blocker_id, difference, intergreen = closest
+                    conf_suffix = (
+                        f"; conf group {blocker_id:>2} diff {difference:.2f} sec, "
+                        f"intergreen {intergreen:.2f} sec"
+                    )
+            if show_event and pending_command is not None and pending_command.desired_green == target:
                 delay = now - pending_command.started_at
-                if delay >= args.delay_threshold and not pending_command.warned:
+                if (
+                    delay >= args.delay_threshold and not pending_command.warned
+                ) or (started_green and args.conf_time):
                     action = "GO_GREEN" if target else "GO_RED"
                     intergreen = " INT" if started_green and previous.substate == "G" else ""
                     print(
-                        f"{action} group {group_id} delay {delay:.2f} sec{intergreen}.",
+                        f"{action_group_label(action, group_id)} delay {delay:.2f} sec"
+                        f"{intergreen}{conf_suffix}.",
                         flush=True,
                     )
-            else:
+            elif show_event:
                 action = "GO_GREEN" if target else "GO_RED"
-                print(f"{action} group {group_id} (no matching command).", flush=True)
+                print(
+                    f"{action_group_label(action, group_id)} "
+                    f"(no matching command){conf_suffix}.",
+                    flush=True,
+                )
 
         if substate in AMBER_SUBSTATES and not state_unchanged:
             amber_started_at[group_id] = now
+        if started_amber:
+            green_ended_at[group_id] = now
 
         for target_group, pending_command in pending.items():
             matrix_delay = (
@@ -583,12 +646,15 @@ async def run() -> None:
                             amber_started_at,
                         )
                         print(
-                            f"{action} group {group_id} delay {delay:.2f} sec "
+                            f"{action_group_label(action, group_id)} delay {delay:.2f} sec "
                             f"(pending; current {actual}; {explanation}).",
                             flush=True,
                         )
-                    else:
-                        print(f"{action} group {group_id} delay {delay:.2f} sec.", flush=True)
+                    elif args.show_red:
+                        print(
+                            f"{action_group_label(action, group_id)} delay {delay:.2f} sec.",
+                            flush=True,
+                        )
                     command.warned = True
     finally:
         await nc.drain()
