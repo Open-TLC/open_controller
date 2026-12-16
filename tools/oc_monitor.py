@@ -3,9 +3,9 @@
 Run from the repository root, for example:
     python tools/oc_monitor.py --controller-id 266 --params-file models/JS_266_DEMO/contr/JS1_266_DEMO_042026E3_logical_groups_test.yaml
 
-When a parameter file is supplied, the monitor reads the signal-group order,
-intergreen matrix, and min_amber_red values. The matrix row is the commanded
-group and the column is a potentially blocking group.
+When a parameter file is supplied, the monitor reads the signal-group order
+and intergreen matrix. Matrix rows are ending groups and columns are starting
+groups.
 """
 
 import argparse
@@ -13,7 +13,7 @@ import asyncio
 import json
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,10 +34,9 @@ DEFAULT_PARAMS_FILE = (
 )
 CONTROL_PREFIX = "group.control"
 STATUS_PREFIX = "group.status"
-GREEN_START_SUBSTATES = {"0", "1"}
-TRANSITION_SUBSTATES = {"<", "N", "Y", "y", "u"}
+INTERGREEN_SUBSTATE = "g"
+TRANSITION_SUBSTATES = {"<", "N", "Y", "y", "u", "9"}
 AMBER_SUBSTATES = {"<", "N", "Y", "y"}
-BLOCKING_SUBSTATES = {"g", "0", "1", "4", "5", "<"}
 POLL_INTERVAL = 0.1
 
 
@@ -53,15 +52,16 @@ class GroupStatus:
 class PendingCommand:
     desired_green: bool
     started_at: float
-    warned: bool = False
-    intergreen_blockers: dict[int, float] = field(default_factory=dict)
+    intergreen_started_at: float | None = None
+    first_green_state: str | None = None
+    first_green_state_at: float | None = None
 
 
 @dataclass
 class ControllerParameters:
     group_ids: list[int]
+    # Intergreen seconds, indexed as ending group -> starting group.
     intergreens: dict[int, dict[int, float]]
-    min_amber_red: dict[int, float]
 
 
 def parse_args() -> argparse.Namespace:
@@ -69,6 +69,12 @@ def parse_args() -> argparse.Namespace:
         description="Monitor NATS group.control commands and group.status reports.",
     )
     parser.add_argument("--controller-id", default="266")
+    parser.add_argument(
+        "--filter",
+        type=int,
+        metavar="GROUP",
+        help="Print events only for this signal group number",
+    )
     parser.add_argument(
         "--all-controllers",
         action="store_true",
@@ -96,12 +102,12 @@ def parse_args() -> argparse.Namespace:
         "--delay-threshold",
         type=float,
         default=1.0,
-        help="Seconds before an unfulfilled command is reported as delayed",
+        help="Minimum GO_RED command-to-status delay in seconds for printing",
     )
     parser.add_argument(
         "--conf-time",
         action="store_true",
-        help="At green start, report the closest observed conflict-group clearance time",
+        help="At green start, compare observed time with the latest configured conflict clearance time",
     )
     return parser.parse_args()
 
@@ -194,7 +200,7 @@ def _find_parameter_block(
 
 def load_controller_parameters(path: Path, controller_id: str) -> ControllerParameters:
     data = load_parameter_data(path)
-    options, owner = _find_parameter_block(data, controller_id)
+    options, _ = _find_parameter_block(data, controller_id)
     raw_ids = options["group_list"]
     group_ids = [parse_group_id(group_id) for group_id in raw_ids]
     matrix = options["intergreens"]
@@ -204,43 +210,19 @@ def load_controller_parameters(path: Path, controller_id: str) -> ControllerPara
         raise ValueError("Intergreen matrix dimensions must match group_list")
 
     intergreens: dict[int, dict[int, float]] = {}
-    for row_index, target_id in enumerate(group_ids):
-        intergreens[target_id] = {}
-        for col_index, blocker_id in enumerate(group_ids):
+    for row_index, ending_id in enumerate(group_ids):
+        intergreens[ending_id] = {}
+        for col_index, starting_id in enumerate(group_ids):
             delay = float(matrix[row_index][col_index])
             if not math.isfinite(delay) or delay < 0:
                 raise ValueError("Intergreen matrix values must be finite and non-negative")
             if delay > 0:
-                intergreens[target_id][blocker_id] = delay
+                intergreens[ending_id][starting_id] = delay
 
     signal_groups = options.get("signal_groups", {})
     if not isinstance(signal_groups, dict):
         signal_groups = {}
-    min_amber_red: dict[int, float] = {}
-    for group_name, group_options in signal_groups.items():
-        try:
-            group_id = parse_group_id(group_name)
-            value = float(group_options.get("min_amber_red", 1.0))
-        except (AttributeError, TypeError, ValueError):
-            continue
-        if math.isfinite(value) and value >= 0:
-            min_amber_red[group_id] = value
-
-    # Some flat parameter files place signal_groups beside controller.
-    if not min_amber_red and isinstance(owner, dict):
-        controller_block = owner.get("controller", owner)
-        raw_groups = controller_block.get("signal_groups", {})
-        if isinstance(raw_groups, dict):
-            for group_name, group_options in raw_groups.items():
-                try:
-                    group_id = parse_group_id(group_name)
-                    value = float(group_options.get("min_amber_red", 1.0))
-                except (AttributeError, TypeError, ValueError):
-                    continue
-                if math.isfinite(value) and value >= 0:
-                    min_amber_red[group_id] = value
-
-    return ControllerParameters(group_ids, intergreens, min_amber_red)
+    return ControllerParameters(group_ids, intergreens)
 
 
 def config_nats_endpoint(data: dict[str, Any]) -> tuple[str, int]:
@@ -267,9 +249,13 @@ def make_nats_url(server: str, port: int) -> str:
 def classify_status(data: dict[str, Any]) -> tuple[bool | None, str, str]:
     substate = str(data.get("substate", "")).strip()
     raw_green = data.get("green")
-    if isinstance(raw_green, bool):
+    # These states mark the end of full green. State 9 is pedestrian flashing
+    # green; like vehicle amber, it is included in the green-to-green IG.
+    if substate in TRANSITION_SUBSTATES or substate.lower() in {"0", "a", "b", "f", "g"}:
+        green: bool | None = False
+    elif isinstance(raw_green, bool):
         green: bool | None = raw_green
-    elif substate in {"0", "1", "3", "4", "5", "7", "8"}:
+    elif substate in {"1", "3", "4", "5", "7", "8"}:
         green = True
     elif substate:
         green = False
@@ -307,74 +293,33 @@ def status_matches(status: GroupStatus | None, target_green: bool) -> bool:
     return status.substate in AMBER_SUBSTATES
 
 
-def active_intergreen_blockers(
-    target_group: int,
-    statuses: dict[int, GroupStatus],
-    params: ControllerParameters | None,
-) -> dict[int, float]:
-    if params is None:
-        return {}
-    possible: dict[int, float] = {}
-    for blocker_id, delay in params.intergreens.get(target_group, {}).items():
-        state = statuses.get(blocker_id)
-        if state is None:
-            continue
-        if state.green is True or state.substate in BLOCKING_SUBSTATES:
-            possible[blocker_id] = delay
-    return possible
-
-
-def intergreen_explanation(
-    target_group: int,
-    blockers: dict[int, float],
-    statuses: dict[int, GroupStatus],
-    params: ControllerParameters | None,
-    now: float,
-    amber_started_at: dict[int, float],
-) -> str:
-    if params is None:
-        return "intergreen cause not checked (no parameter file loaded)"
-    if not blockers:
-        return "no active intergreen blocker identified from current statuses"
-
-    amber_red = params.min_amber_red.get(target_group, 1.0)
-    details = []
-    for blocker_id, matrix_time in sorted(blockers.items()):
-        blocker_status = statuses.get(blocker_id)
-        required_after_amber = max(0.0, matrix_time - amber_red)
-        detail = f"group {blocker_id:>2}: matrix {matrix_time:g}s"
-        if blocker_status and blocker_id in amber_started_at:
-            elapsed_amber = max(0.0, now - amber_started_at[blocker_id])
-            remaining = max(0.0, required_after_amber - elapsed_amber)
-            detail += f", about {remaining:.1f}s intergreen remaining after amber"
-        details.append(detail)
-    return "possible intergreen wait: " + "; ".join(details)
-
-
-def closest_conflict_clearance(
+def conflict_clearance_at_green_start(
     target_group: int,
     green_started_at: float,
     green_ended_at: dict[int, float],
     params: ControllerParameters | None,
-) -> tuple[int, float, float] | None:
-    """Return blocker, elapsed-after-intergreen, and matrix intergreen seconds."""
+) -> tuple[float, int, float] | None:
+    """Return actual minus the latest green-to-green conflict clearance time."""
     if params is None:
         return None
-    candidates = []
-    for blocker_id, intergreen in params.intergreens.get(target_group, {}).items():
+    candidates: list[tuple[float, int, float]] = []
+    for blocker_id in params.group_ids:
+        intergreen = params.intergreens.get(blocker_id, {}).get(target_group)
+        if intergreen is None:
+            continue
         ended_at = green_ended_at.get(blocker_id)
         if ended_at is None:
             continue
-        difference = green_started_at - (ended_at + intergreen)
-        candidates.append((difference, blocker_id, intergreen))
+        candidates.append((ended_at + intergreen, blocker_id, intergreen))
     if not candidates:
         return None
-    difference, blocker_id, intergreen = min(candidates)
-    return blocker_id, difference, intergreen
+    earliest_green_at, blocker_id, intergreen = max(candidates)
+    return green_started_at - earliest_green_at, blocker_id, intergreen
 
 
 async def run() -> None:
     args = parse_args()
+    monitor_started_at = time.monotonic()
     if args.delay_threshold < 0:
         raise ValueError("delay threshold must be zero or greater")
 
@@ -420,12 +365,17 @@ async def run() -> None:
     )
     print(f"Connected to {nats_url}; subscribing to command and status subjects.", flush=True)
     statuses: dict[int, GroupStatus] = {}
-    amber_started_at: dict[int, float] = {}
     green_ended_at: dict[int, float] = {}
     pending: dict[int, PendingCommand] = {}
     last_command_target: dict[int, bool] = {}
     observed_controller_ids: set[str] = set()
     matched_messages = 0
+
+    def time_prefix(event_at: float) -> str:
+        return f"{event_at - monitor_started_at:.1f}s "
+
+    def should_print_group(group_id: int) -> bool:
+        return args.filter is None or group_id == args.filter
 
     def report_controller_mismatch(kind: str, message_controller_id: str) -> None:
         if message_controller_id != str(args.controller_id) and message_controller_id not in observed_controller_ids:
@@ -439,8 +389,6 @@ async def run() -> None:
     async def control_handler(msg: Any) -> None:
         nonlocal matched_messages
         matched_messages += 1
-        if args.raw_messages:
-            print(f"RX RAW {msg.subject}: {msg.data.decode('utf-8', errors='replace')}", flush=True)
         try:
             data = json.loads(msg.data.decode("utf-8"))
             subject_prefix = f"{CONTROL_PREFIX}."
@@ -454,6 +402,8 @@ async def run() -> None:
             if message_controller_id != str(args.controller_id):
                 return
             group_id = parse_group_id(message_group_id)
+            if args.raw_messages and should_print_group(group_id):
+                print(f"RX RAW {msg.subject}: {msg.data.decode('utf-8', errors='replace')}", flush=True)
             target = command_target(data)
             if target is None:
                 print(f"Ignoring command with unknown target on {msg.subject}.")
@@ -479,14 +429,23 @@ async def run() -> None:
         if existing and existing.desired_green == target:
             # Repeated heartbeat/control messages do not reset the delay clock.
             return
-        blockers = active_intergreen_blockers(group_id, statuses, params) if target else {}
-        pending[group_id] = PendingCommand(target, now, intergreen_blockers=blockers)
+        pending_command = PendingCommand(target, now)
+        if (
+            target
+            and current is not None
+            and current.substate.lower() == INTERGREEN_SUBSTATE
+        ):
+            pending_command.intergreen_started_at = current.received_at
+        if target and current is not None and current.substate == "0":
+            # The status may have reached state 0 just before its control
+            # message was delivered; then the command-to-state-0 delay is 0.
+            pending_command.first_green_state = "0"
+            pending_command.first_green_state_at = now
+        pending[group_id] = pending_command
 
     async def status_handler(msg: Any) -> None:
         nonlocal matched_messages
         matched_messages += 1
-        if args.raw_messages:
-            print(f"RX RAW {msg.subject}: {msg.data.decode('utf-8', errors='replace')}", flush=True)
         try:
             data = json.loads(msg.data.decode("utf-8"))
             # The NATS subject is authoritative; some publishers reuse or omit
@@ -502,6 +461,8 @@ async def run() -> None:
             if message_controller_id != str(args.controller_id):
                 return
             group_id = parse_group_id(message_group_id)
+            if args.raw_messages and should_print_group(group_id):
+                print(f"RX RAW {msg.subject}: {msg.data.decode('utf-8', errors='replace')}", flush=True)
             green, color, substate = classify_status(data)
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
             print(f"Ignoring malformed status message on {msg.subject}.")
@@ -517,72 +478,97 @@ async def run() -> None:
         current = GroupStatus(green, color, substate, state_since)
         statuses[group_id] = current
         pending_command = pending.get(group_id)
+        # The controller reports `g` while waiting for conflicts to clear,
+        # `0` during amber-red, and `1` when green actually starts. Use the
+        # published green flag for the start edge; state `0` is not green.
         started_green = (
+            previous is not None and current.green is True and previous.green is not True
+        )
+        ended_green = (
+            previous is not None and previous.green is True and current.green is not True
+        )
+        entered_intergreen = (
             previous is not None
-            and substate in GREEN_START_SUBSTATES
-            and previous.substate not in GREEN_START_SUBSTATES
+            and substate.lower() == INTERGREEN_SUBSTATE
+            and previous.substate.lower() != INTERGREEN_SUBSTATE
         )
         started_amber = (
             previous is not None
             and substate in AMBER_SUBSTATES
             and previous.substate not in AMBER_SUBSTATES
         )
-        if started_green or started_amber:
-            target = started_green
-            show_event = started_green or args.show_red
-            conf_suffix = ""
-            if started_green and args.conf_time:
-                closest = closest_conflict_clearance(
+        if entered_intergreen and pending_command and pending_command.desired_green:
+            pending_command.intergreen_started_at = now
+
+        started_green_stage = (
+            previous is not None
+            and substate in {"0", "1"}
+            and previous.substate != substate
+        )
+        if started_green_stage and pending_command and pending_command.desired_green:
+            if pending_command.first_green_state is None:
+                pending_command.first_green_state = substate
+                pending_command.first_green_state_at = now
+
+        if started_green and pending_command and pending_command.desired_green:
+            first_state_at = pending_command.first_green_state_at or now
+            first_state = pending_command.first_green_state or substate
+            delay = first_state_at - pending_command.started_at
+            intergreen_duration = (
+                now - pending_command.intergreen_started_at
+                if pending_command.intergreen_started_at is not None
+                else None
+            )
+            intergreen_text = (
+                f"{intergreen_duration:.2f}s"
+                if intergreen_duration is not None
+                else "n/a"
+            )
+            if args.conf_time:
+                clearance = conflict_clearance_at_green_start(
                     group_id,
                     now,
                     green_ended_at,
                     params,
                 )
-                if closest is None:
-                    conf_suffix = "; conf-time unavailable (no observed conflict green end)"
+                if clearance is None:
+                    ig_delta = "n/a"
+                    limiting_group = "--"
+                    intergreen_time = "n/a"
+                    ig_note = "no_observed_conflict_end"
                 else:
-                    blocker_id, difference, intergreen = closest
-                    conf_suffix = (
-                        f"; conf group {blocker_id:>2} diff {difference:.2f} sec, "
-                        f"intergreen {intergreen:.2f} sec"
-                    )
-            if show_event and pending_command is not None and pending_command.desired_green == target:
-                delay = now - pending_command.started_at
-                if (
-                    delay >= args.delay_threshold and not pending_command.warned
-                ) or (started_green and args.conf_time):
-                    action = "GO_GREEN" if target else "GO_RED"
-                    intergreen = " INT" if started_green and previous.substate == "G" else ""
-                    print(
-                        f"{action_group_label(action, group_id)} delay {delay:.2f} sec"
-                        f"{intergreen}{conf_suffix}.",
-                        flush=True,
-                    )
-            elif show_event:
-                action = "GO_GREEN" if target else "GO_RED"
+                    delta, blocker_id, configured_ig = clearance
+                    ig_delta = f"{delta:+.2f}s"
+                    limiting_group = str(blocker_id)
+                    intergreen_time = f"{configured_ig:.2f}s"
+                    ig_note = "ok"
+            else:
+                ig_delta = "n/a"
+                limiting_group = "--"
+                intergreen_time = "n/a"
+                ig_note = "disabled"
+
+            if should_print_group(group_id):
                 print(
-                    f"{action_group_label(action, group_id)} "
-                    f"(no matching command){conf_suffix}.",
+                    f"{time_prefix(now):>7}"
+                    f"{action_group_label('GO_GREEN', group_id)} "
+                    f"delay {delay:5.2f}s first_state={first_state} "
+                    f"intergreen={intergreen_text:>6} "
+                    f"IG_delta={ig_delta:>7} limiting_group={limiting_group:>2} "
+                    f"IG={intergreen_time:>5} note={ig_note}.",
+                    flush=True,
+                )
+        elif started_amber and args.show_red and pending_command and not pending_command.desired_green:
+            delay = now - pending_command.started_at
+            if should_print_group(group_id) and delay >= args.delay_threshold:
+                print(
+                    f"{time_prefix(now)}{action_group_label('GO_RED', group_id)} "
+                    f"delay {delay:.2f} sec.",
                     flush=True,
                 )
 
-        if substate in AMBER_SUBSTATES and not state_unchanged:
-            amber_started_at[group_id] = now
-        if started_amber:
+        if ended_green:
             green_ended_at[group_id] = now
-
-        for target_group, pending_command in pending.items():
-            matrix_delay = (
-                params.intergreens.get(target_group, {}).get(group_id)
-                if params
-                else None
-            )
-            if (
-                pending_command.desired_green
-                and matrix_delay is not None
-                and (green is True or substate in BLOCKING_SUBSTATES)
-            ):
-                pending_command.intergreen_blockers[group_id] = matrix_delay
 
         command = pending.get(group_id)
         if command and status_matches(current, command.desired_green):
@@ -605,9 +591,8 @@ async def run() -> None:
         if params
         else "intergreen analysis unavailable; pass --params-file to enable it"
     )
-    monitor_started_at = time.monotonic()
     print(
-        f"Monitoring controller {args.controller_id}; delay threshold "
+        f"Monitoring controller {args.controller_id}; GO_RED delay threshold "
         f"{args.delay_threshold:g}s; {matrix_note}.",
         flush=True,
     )
@@ -626,36 +611,6 @@ async def run() -> None:
                     flush=True,
                 )
                 no_traffic_reported = True
-            for group_id, command in list(pending.items()):
-                delay = now - command.started_at
-                if delay >= args.delay_threshold and not command.warned:
-                    action = "GO_GREEN" if command.desired_green else "GO_RED"
-                    if command.desired_green:
-                        current = statuses.get(group_id)
-                        actual = (
-                            f"substate {current.substate!r} ({current.color})"
-                            if current
-                            else "no status received yet"
-                        )
-                        explanation = intergreen_explanation(
-                            group_id,
-                            command.intergreen_blockers,
-                            statuses,
-                            params,
-                            now,
-                            amber_started_at,
-                        )
-                        print(
-                            f"{action_group_label(action, group_id)} delay {delay:.2f} sec "
-                            f"(pending; current {actual}; {explanation}).",
-                            flush=True,
-                        )
-                    elif args.show_red:
-                        print(
-                            f"{action_group_label(action, group_id)} delay {delay:.2f} sec.",
-                            flush=True,
-                        )
-                    command.warned = True
     finally:
         await nc.drain()
 

@@ -6,8 +6,8 @@ Usage from the repository root:
 
 Each JSON or YAML file must contain ``group_list`` and a square ``intergreens``
 matrix. The matrix may be at the document root or nested in a controller
-configuration. Matrix rows are target groups and columns are conflicting
-groups. The report is written to ``tools/intergreen_comparison.md`` by default.
+configuration. Matrix rows are ending (conflicting) groups and columns are
+starting groups. The report is written to ``tools/intergreen_comparison.md`` by default.
 """
 
 from __future__ import annotations
@@ -173,7 +173,7 @@ def matrix_table(
     lines = [
         f"## {title}",
         "",
-        "Rows are target groups; columns are conflicting groups. Values are seconds.",
+        "Rows are ending (conflicting) groups; columns are starting groups. Values are seconds.",
         "```text",
         f"{row_header:>{row_width}} | "
         + " | ".join(f"{group:>{cell_width}}" for group in groups),
@@ -259,12 +259,12 @@ def conflict_summary(
 
             if itc_value > 0 and oc_value == 0:
                 missing_from_oc.append(
-                    f"- Target group {target_group} -> conflict group "
+                    f"- Conflict group {target_group} -> starting group "
                     f"{conflict_group}: OC 0 s, ITC {format_value(itc_value)} s"
                 )
             elif oc_value > 0 and itc_value == 0:
                 extra_in_oc.append(
-                    f"- Target group {target_group} -> conflict group "
+                    f"- Conflict group {target_group} -> starting group "
                     f"{conflict_group}: OC {format_value(oc_value)} s, ITC 0 s"
                 )
 
@@ -294,7 +294,7 @@ def summary_section(
 
     return f"""## Conflict pair summary
 
-Pairs are listed from target group (row) to conflict group (column). Groups not present in both files ({group_note}) are excluded from pair comparisons.
+Pairs are listed from conflict group (row) to starting group (column). Groups not present in both files ({group_note}) are excluded from pair comparisons.
 
 ### Conflict missing from OC (ITC > 0, OC = 0)
 

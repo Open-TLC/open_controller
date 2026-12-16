@@ -7,7 +7,7 @@ Groups absent from one input are shown as n/a and excluded from difference count
 
 ## ITC: ITC_266_intergreens.json
 
-Rows are target groups; columns are conflicting groups. Values are seconds.
+Rows are ending (conflicting) groups; columns are starting groups. Values are seconds.
 ```text
   R/C |      1 |      2 |      3 |      4 |      5 |      6 |      7 |      8 |      9 |     10 |     11 |     12 |     13 |     14 |     15 |     16 |     17 |     18 |     19 |     20 |     21
 ------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+-------
@@ -36,7 +36,7 @@ Rows are target groups; columns are conflicting groups. Values are seconds.
 
 ## Open Controller: JS1_266_TEST_122026.yaml
 
-Rows are target groups; columns are conflicting groups. Values are seconds.
+Rows are ending (conflicting) groups; columns are starting groups. Values are seconds.
 ```text
   R/C |      1 |      2 |      3 |      4 |      5 |      6 |      7 |      8 |      9 |     10 |     11 |     12 |     13 |     14 |     15 |     16 |     17 |     18 |     19 |     20 |     21
 ------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+-------
@@ -65,7 +65,7 @@ Rows are target groups; columns are conflicting groups. Values are seconds.
 
 ## Difference: Open Controller - ITC
 
-Rows are target groups; columns are conflicting groups. Values are seconds.
+Rows are ending (conflicting) groups; columns are starting groups. Values are seconds.
 ```text
   R/C |      1 |      2 |      3 |      4 |      5 |      6 |      7 |      8 |      9 |     10 |     11 |     12 |     13 |     14 |     15 |     16 |     17 |     18 |     19 |     20 |     21
 ------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+--------+-------
@@ -94,12 +94,12 @@ Rows are target groups; columns are conflicting groups. Values are seconds.
 
 ## Conflict pair summary
 
-Pairs are listed from target group (row) to conflict group (column). Groups not present in both files (18) are excluded from pair comparisons.
+Pairs are listed from conflict group (row) to starting group (column). Groups not present in both files (18) are excluded from pair comparisons.
 
 ### Conflict missing from OC (ITC > 0, OC = 0)
 
-- Target group 1 -> conflict group 19: OC 0 s, ITC 6 s
-- Target group 1 -> conflict group 20: OC 0 s, ITC 5 s
+- Conflict group 1 -> starting group 19: OC 0 s, ITC 6 s
+- Conflict group 1 -> starting group 20: OC 0 s, ITC 5 s
 
 ### Conflict extra in OC (OC > 0, ITC = 0)
 
