@@ -78,13 +78,14 @@ class PhaseRingController(SignalController):
                 f"group_list has {len(self._group_ids)}",
             )
 
-        # Build intergreens lookup dictionary per group ID
+        # Matrix rows are ending (conflicting) groups and columns are starting
+        # groups. Each starting group's lookup is therefore built from its column.
         intergreens_by_group: dict[str, dict[str, float]] = {
-            gid: {
-                other_id: float(intergreen_matrix[i][j])
-                for j, other_id in enumerate(self._group_ids)
+            starting_id: {
+                ending_id: float(intergreen_matrix[row_index][column_index])
+                for row_index, ending_id in enumerate(self._group_ids)
             }
-            for i, gid in enumerate(self._group_ids)
+            for column_index, starting_id in enumerate(self._group_ids)
         }
 
         # Initialize SignalGroups with mandatory intergreens dict
@@ -323,13 +324,14 @@ class PhaseRingController(SignalController):
 
     def _set_conflict_groups(self, intergreen_matrix: list[list[float]]) -> None:
         """Assign conflicting signal groups based on the intergreen matrix."""
-        for i, grp in enumerate(self._groups):
+        for column_index, starting_id in enumerate(self._group_ids):
+            starting_group = self._groups_by_id[starting_id]
             conflicts = [
-                self._groups[j]
-                for j, delay in enumerate(intergreen_matrix[i])
-                if delay > 0.0
+                self._groups_by_id[ending_id]
+                for row_index, ending_id in enumerate(self._group_ids)
+                if intergreen_matrix[row_index][column_index] > 0.0
             ]
-            grp.add_conflict_groups(conflicts)
+            starting_group.add_conflict_groups(conflicts)
 
     def _get_groups_by_phase(
         self,

@@ -99,8 +99,7 @@ class StatePublisher:
         if isinstance(states, dict):
             return states.copy()
         return {
-            group_id: states[index]
-            for index, group_id in enumerate(self._group_ids)
+            group_id: states[index] for index, group_id in enumerate(self._group_ids)
         }
 
     async def _publish_to_nats(
@@ -132,7 +131,7 @@ class StatePublisher:
             await self._nc.publish(subject, msg)
 
 
-GREEN_SUBSTATES = ["1", "4", "5"]
+GREEN_SUBSTATES = ["0", "1", "4", "5"]
 
 
 def _is_green(state: str) -> bool:

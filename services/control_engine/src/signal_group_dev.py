@@ -181,6 +181,7 @@ class SignalGroup:
                 self.set_signal_state("g")
 
         elif self.signal_state == "g" and self.intergreens_passed():
+            self._amber_red_start_at()
             self.set_signal_state("0")
 
         elif self.signal_state == "0" and self._min_amber_red_time_passed():
